@@ -21,7 +21,7 @@
   },
   "dependencies": {
     "bcryptjs": "^3.0.3",
-    "hono": "^4.13.24"
+    "hono": "^5.0.0"
   },
   "devDependencies": {
     "@types/node": "^26.6.11",
