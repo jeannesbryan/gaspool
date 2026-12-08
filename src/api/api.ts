@@ -42,6 +42,24 @@ import {
   getDoctorSpeedLimits,
   recalculateDoctorStats,
 } from "./activity-doctor-stats";
+// Bentuk body JSON tiap endpoint. Ini kontrak, bukan validasi: nilainya tetap
+// JSON mentah dari klien dan handler tetap menormalkannya sendiri.
+import type {
+  DoctorApplyBody,
+  GpxRouteBody,
+  LiveStartBody,
+  PeletonRouteBody,
+  RadarSyncBody,
+  RadioCleanupBody,
+  RideSaveBody,
+  RideUpdateBody,
+  RideVisibilityBody,
+  RouteFavoriteBody,
+  RoutePlanBody,
+  RouteRenameBody,
+  SegmentCreateBody,
+  SegmentRenameBody,
+} from "./request-bodies";
 
 const api = new Hono<{ Bindings: Bindings }>();
 const DEFAULT_PUBLIC_PROFILE_SLUG = "rider";
@@ -59,14 +77,18 @@ const normalizePublicProfileSlug = (value?: string) => {
 const getPublicProfileSlug = (env: Bindings) =>
   normalizePublicProfileSlug(env.PUBLIC_PROFILE_SLUG);
 
-const sanitizeRoomId = (value: string) =>
+// Keduanya menerima nilai apa pun dan merapikannya sendiri lewat `String(value
+// || "")`. Tipenya `unknown`, bukan `string`, karena pemanggilnya adalah body
+// JSON dari klien yang belum divalidasi — dengan `string`, typecheck hanya akan
+// memaksa cast di setiap call site tanpa menambah pemeriksaan apa pun.
+const sanitizeRoomId = (value: unknown) =>
   String(value || "")
     .trim()
     .toUpperCase()
     .replace(/[^A-Z0-9_-]/g, "")
     .slice(0, 48);
 
-const sanitizeRadioUser = (value: string) =>
+const sanitizeRadioUser = (value: unknown) =>
   String(value || "")
     .trim()
     .replace(/[^a-zA-Z0-9_-]/g, "")
@@ -3314,7 +3336,7 @@ api.post("/route_plan", protectAPI, async (c) => {
       );
     }
 
-    const body = await c.req.json();
+    const body = await c.req.json<RoutePlanBody>();
     const rawWaypoints = Array.isArray(body?.waypoints)
       ? body.waypoints
       : Array.isArray(body?.points)
@@ -3465,7 +3487,7 @@ api.post("/route_plan", protectAPI, async (c) => {
 
 api.post("/route_plan_gpx", protectAPI, async (c) => {
   try {
-    const body = await c.req.json();
+    const body = await c.req.json<GpxRouteBody>();
     const routeData = normalizeGPXRoute(body);
     const fileName = `gaspool/routes/route_gpx_${Date.now()}_${Math.floor(
       Math.random() * 1000,
@@ -3570,7 +3592,7 @@ api.post("/route_plan/:id/favorite", protectAPI, async (c) => {
   try {
     await ensurePlannedRouteFavoriteColumn(c.env.DB);
 
-    const body = await c.req.json().catch(() => ({}));
+    const body = await c.req.json<RouteFavoriteBody>().catch(() => ({} as RouteFavoriteBody));
     const isFavorite =
       body?.is_favorite === true ||
       body?.is_favorite === 1 ||
@@ -3704,7 +3726,7 @@ api.get("/route_plan/:id", protectAPI, async (c) => {
 
 api.post("/peleton_route", protectAPI, async (c) => {
   try {
-    const body = await c.req.json().catch(() => ({}));
+    const body = await c.req.json<PeletonRouteBody>().catch(() => ({} as PeletonRouteBody));
     const room = sanitizeRoomId(body?.room);
     const routeId = Number(body?.route_id || body?.routeId || 0);
 
@@ -3819,7 +3841,7 @@ api.get("/peleton_route/:room", async (c) => {
 
 api.put("/route_plan/:id", protectAPI, async (c) => {
   try {
-    const body = await c.req.json();
+    const body = await c.req.json<RouteRenameBody>();
     const name = String(body?.name || "").trim().slice(0, 80);
 
     if (!name) {
@@ -3917,7 +3939,7 @@ api.delete("/route_plan/:id", protectAPI, async (c) => {
 // 2. Save a New Recording (Save Ride Chunking) to R2 and D1
 api.post("/save_ride", protectAPI, async (c) => {
   try {
-    const b = await c.req.json();
+    const b = await c.req.json<RideSaveBody>();
     const {
       uuid,
       chunk_index,
@@ -4242,7 +4264,7 @@ api.get("/activity_doctor/:id", protectAPI, async (c) => {
 // 3b. Activity Doctor v5 apply auto repair
 api.post("/activity_doctor/:id/apply", protectAPI, async (c) => {
   const id = Number(c.req.param("id"));
-  const body = await c.req.json().catch(() => ({}));
+  const body = await c.req.json<DoctorApplyBody>().catch(() => ({} as DoctorApplyBody));
   const confirmed =
     body?.confirm_auto_repair === true ||
     body?.confirm === true ||
@@ -4518,7 +4540,7 @@ api.post("/edit_ride/:id", protectAPI, async (c) => {
     return c.json({ success: false, message: "ID aktivitas tidak valid." }, 400);
   }
 
-  const body = await c.req.json();
+  const body = await c.req.json<RideUpdateBody>();
   const updates: string[] = [];
   const values: any[] = [];
 
@@ -4561,7 +4583,7 @@ api.post("/edit_ride/:id", protectAPI, async (c) => {
 
 api.post("/ride_visibility/:id", protectAPI, async (c) => {
   try {
-    const body = await c.req.json();
+    const body = await c.req.json<RideVisibilityBody>();
     const isPublic =
       body?.is_public === true ||
       body?.is_public === 1 ||
@@ -4791,7 +4813,7 @@ api.post("/segments", protectAPI, async (c) => {
   try {
     await ensurePersonalSegmentsTable(c.env.DB);
 
-    const body = await c.req.json();
+    const body = await c.req.json<SegmentCreateBody>();
     const sourceRideId = Number(body?.source_ride_id || body?.ride_id);
 
     if (!Number.isFinite(sourceRideId) || sourceRideId <= 0) {
@@ -4933,7 +4955,7 @@ api.put("/segments/:id", protectAPI, async (c) => {
     await ensurePersonalSegmentsTable(c.env.DB);
 
     const id = Number(c.req.param("id"));
-    const body = await c.req.json();
+    const body = await c.req.json<SegmentRenameBody>();
     const name = sanitizeSegmentName(body?.name);
 
     if (!Number.isFinite(id) || id <= 0) {
@@ -5246,7 +5268,7 @@ api.delete("/delete_ride/:id", protectAPI, async (c) => {
 // the viewer correctly and so the random token is not shown on screen.
 api.post("/live_start", async (c) => {
   try {
-    const body = await c.req.json().catch(() => ({}));
+    const body = await c.req.json<LiveStartBody>().catch(() => ({} as LiveStartBody));
     const user = sanitizeRadioUser(body?.user);
     const token = createLiveShareToken();
 
@@ -5261,7 +5283,7 @@ api.post("/live_start", async (c) => {
 
 api.post("/radar_sync", async (c) => {
   try {
-    const { room, user, lat, lng, speed } = await c.req.json();
+    const { room, user, lat, lng, speed } = await c.req.json<RadarSyncBody>();
     // `room` comes from the client and is used directly as a KV prefix. Without
     // sanitising, a value like "A:B" or "\n" could write into another room's
     // namespace, the same thing already prevented in the /radio endpoint.
@@ -5412,7 +5434,7 @@ api.post("/radio", async (c) => {
 
 api.post("/radio_cleanup", protectAPI, async (c) => {
   try {
-    const body = await c.req.json().catch(() => ({}));
+    const body = await c.req.json<RadioCleanupBody>().catch(() => ({} as RadioCleanupBody));
     const room = sanitizeRoomId(body?.room);
 
     if (!room || room === "SINGLE_MODE") {
