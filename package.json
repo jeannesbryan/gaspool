@@ -21,13 +21,13 @@
   },
   "dependencies": {
     "bcryptjs": "^3.0.3",
-    "hono": "^5.0.3"
+    "hono": "^5.0.4"
   },
   "devDependencies": {
     "@types/node": "^26.6.12",
     "prettier": "^3.10.3",
     "typescript": "^7.1.2",
-    "wrangler": "^4.176.0"
+    "wrangler": "^4.176.1"
   },
   "overrides": {},
   "engines": {
@@ -35,6 +35,6 @@
   },
   "allowScripts": {
     "esbuild@0.28.2": true,
-    "workerd@1.20261216.1": true
+    "workerd@1.20261217.1": true
   }
 }
