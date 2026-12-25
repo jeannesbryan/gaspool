@@ -1,5 +1,5 @@
-const CACHE_NAME = "gaspool-pwa-v2";
-const NAV_CACHE_NAME = "gaspool-nav-v1";
+const CACHE_NAME = "gaspool-pwa-v3";
+const NAV_CACHE_NAME = "gaspool-nav-v2";
 const OFFLINE_URL = "/offline.html";
 
 const PRECACHE_URLS = [
@@ -7,6 +7,33 @@ const PRECACHE_URLS = [
   "/manifest.json",
   "/assets/android-chrome-512x512.png",
 ];
+
+const PRIVATE_PREFIXES = [
+  "/",
+  "/login",
+  "/logout",
+  "/record",
+  "/detail",
+  "/video_flex",
+  "/heatmap",
+  "/calendar",
+  "/routes",
+  "/segments",
+  "/route_plan",
+  "/route_import",
+  "/gpx_import",
+  "/sync_strava",
+  "/api",
+];
+
+const isPrivateNavigation = (url) => {
+  const path = url.pathname;
+  if (path === "/offline.html" || path === "/manifest.json") return false;
+  if (path.startsWith("/assets/")) return false;
+  return PRIVATE_PREFIXES.some(
+    (prefix) => path === prefix || (prefix !== "/" && path.startsWith(prefix + "/")) || path === prefix,
+  ) || path === "/";
+};
 
 self.addEventListener("install", (event) => {
   self.skipWaiting();
@@ -64,7 +91,12 @@ self.addEventListener("fetch", (event) => {
   event.respondWith(
     fetch(request)
       .then(async (response) => {
-        if (response && response.ok && response.type === "basic") {
+        if (
+          response &&
+          response.ok &&
+          response.type === "basic" &&
+          !isPrivateNavigation(url)
+        ) {
           const cache = await caches.open(NAV_CACHE_NAME);
           await cache.put(request, response.clone());
         }
@@ -72,18 +104,18 @@ self.addEventListener("fetch", (event) => {
         return response;
       })
       .catch(async () => {
-      const cachedPage = await caches.match(request);
-      if (cachedPage) return cachedPage;
+        const cachedPage = await caches.match(request);
+        if (cachedPage) return cachedPage;
 
-      const cachedOffline = await caches.match(OFFLINE_URL);
-      return (
-        cachedOffline ||
-        new Response("Gaspool sedang offline. Coba lagi saat koneksi kembali.", {
-          status: 503,
-          statusText: "Offline",
-          headers: { "Content-Type": "text/plain; charset=utf-8" },
-        })
-      );
-    }),
+        const cachedOffline = await caches.match(OFFLINE_URL);
+        return (
+          cachedOffline ||
+          new Response("Gaspool sedang offline. Coba lagi saat koneksi kembali.", {
+            status: 503,
+            statusText: "Offline",
+            headers: { "Content-Type": "text/plain; charset=utf-8" },
+          })
+        );
+      }),
   );
 });

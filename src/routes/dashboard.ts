@@ -1,11 +1,14 @@
 import { Hono } from "hono";
 import { getCookie, setCookie, deleteCookie } from "hono/cookie";
-import { verify } from "hono/jwt";
+import { csrf } from "hono/csrf";
 import { Bindings } from "../index";
 import { FAVICON_LINKS } from "../favicon";
 import { buildConsistencyCalendar, formatStreak } from "../consistency-calendar";
+import { captainDisplayName, readCaptainSession } from "../session";
+import { jsonForScript } from "../sanitize";
 
 const dashboard = new Hono<{ Bindings: Bindings }>();
+dashboard.use("*", csrf());
 const DEFAULT_PUBLIC_PROFILE_SLUG = "rider";
 const DEFAULT_PUBLIC_PROFILE_NAME = "Gaspool Rider";
 const DEFAULT_PUBLIC_PROFILE_AVATAR = "/assets/profile.webp";
@@ -54,14 +57,11 @@ const getPublicProfile = (env: Bindings) => ({
 // 1. MAIN DASHBOARD (PWA Command Centre)
 // ==========================================
 dashboard.get("/", async (c) => {
-  const token = getCookie(c, "gaspool_session");
-  if (!token) return c.redirect("/login");
+  const session = await readCaptainSession(c);
+  if (!session) return c.redirect("/login");
 
   try {
-    const payload = (await verify(token, c.env.JWT_SECRET, "HS256")) as {
-      email: string;
-    };
-    const captainName = payload.email.split("@")[0].toUpperCase();
+    const captainName = captainDisplayName(session.email);
 
     return c.html(`
       <!DOCTYPE html>
@@ -236,7 +236,7 @@ dashboard.get("/", async (c) => {
         <div class="container">
           <div class="header">
              <h1>GASPOOL</h1>
-             <p>USER: ${captainName} | <a href="/logout" style="color:#ff4444; text-decoration:none;">TERMINATE SESSION</a></p>
+             <p>USER: ${captainName} | <form method="POST" action="/logout" style="display:inline;"><button type="submit" style="background:none;border:0;color:#ff4444;font:inherit;cursor:pointer;padding:0;">TERMINATE SESSION</button></form></p>
           </div>
 
           <div class="btn-grid">
@@ -1098,7 +1098,7 @@ function escapeHTML(str) {
             };
             
             document.getElementById('btn-delete-link').onclick = async () => {
-                if(confirm('Permanently delete this track?')) {
+                if(confirm('Hapus aktivitas ini secara permanen? Tindakan ini tidak bisa dibatalkan.')) {
                     await fetch('/api/delete_ride/' + id, { method: 'DELETE' });
                     window.location.reload();
                 }
@@ -1125,8 +1125,9 @@ function escapeHTML(str) {
               if (urlStr.startsWith('[') || urlStr.startsWith('{')) {
                   routePayload = JSON.parse(urlStr);
                   pts = routePayload;
-              } else if (urlStr.startsWith('http')) {
-                  const res = await fetch(urlStr); 
+              } else if (id || urlStr.startsWith('http') || urlStr.startsWith('/')) {
+                  const res = await fetch('/api/ride_file/' + encodeURIComponent(id), { cache: 'no-store' });
+                  if (!res.ok) throw new Error('HTTP ' + res.status);
                   routePayload = await res.json();
                   pts = routePayload;
               } else if (urlStr.length > 0) {
@@ -1436,9 +1437,18 @@ let bunkerSyncRunning = false;
                         }
                       );
 
-                    if (!res.ok)
-                      success =
-                        false;
+                    if (!res.ok) {
+                      success = false;
+                    } else {
+                      try {
+                        const payload = await res.json();
+                        if (!payload || payload.success !== true || payload.waiting) {
+                          success = false;
+                        }
+                      } catch {
+                        success = false;
+                      }
+                    }
 
                   } catch {
 
@@ -1472,10 +1482,12 @@ let bunkerSyncRunning = false;
 
               }
 
-              document.getElementById(
-                'bunker-alert'
-              ).style.display =
-                'none';
+              if (anySuccess) {
+                document.getElementById(
+                  'bunker-alert'
+                ).style.display =
+                  'none';
+              }
 
               bunkerSyncRunning =
                 false;
@@ -1513,6 +1525,9 @@ let bunkerSyncRunning = false;
 }
           // Watch for the phone suddenly getting a signal back after Airplane mode / No Service
           window.addEventListener('online', processBunker);
+          if ('serviceWorker' in navigator) {
+            navigator.serviceWorker.register('/sw.js').catch(function() {});
+          }
         </script>
       </body>
       </html>
@@ -1527,8 +1542,7 @@ let bunkerSyncRunning = false;
 // 2. FEATURE: ROUTE PLAN BUILDER
 // ==========================================
 dashboard.get("/route_plan", async (c) => {
-  const token = getCookie(c, "gaspool_session");
-  if (!token) return c.redirect("/login");
+  if (!(await readCaptainSession(c))) return c.redirect("/login");
   const routeId = (c.req.query("route") || "").replace(/[^0-9]/g, "");
 
   return c.html(`
@@ -2488,8 +2502,7 @@ dashboard.get("/route_plan", async (c) => {
 // 3. FEATURE: ROUTE LIBRARY
 // ==========================================
 dashboard.get("/routes", async (c) => {
-  const token = getCookie(c, "gaspool_session");
-  if (!token) return c.redirect("/login");
+  if (!(await readCaptainSession(c))) return c.redirect("/login");
 
   return c.html(`
     <!DOCTYPE html>
@@ -2941,8 +2954,7 @@ dashboard.get("/routes", async (c) => {
 });
 
 dashboard.get("/segments", async (c) => {
-  const token = getCookie(c, "gaspool_session");
-  if (!token) return c.redirect("/login");
+  if (!(await readCaptainSession(c))) return c.redirect("/login");
 
   return c.html(`
     <!DOCTYPE html>
@@ -3264,8 +3276,7 @@ dashboard.get("/segments", async (c) => {
 });
 
 dashboard.get("/route_import", async (c) => {
-  const token = getCookie(c, "gaspool_session");
-  if (!token) return c.redirect("/login");
+  if (!(await readCaptainSession(c))) return c.redirect("/login");
 
   return c.html(`
     <!DOCTYPE html>
@@ -3588,14 +3599,15 @@ dashboard.get("/route_import", async (c) => {
 // 4. FEATURE: HEATMAP OMNI-TRACKER
 // ==========================================
 dashboard.get("/heatmap", async (c) => {
-  const token = getCookie(c, "gaspool_session");
-  if (!token) return c.redirect("/login");
+  if (!(await readCaptainSession(c))) return c.redirect("/login");
 
   try {
     const { results } = await c.env.DB.prepare(
-      "SELECT polyline FROM rides WHERE polyline IS NOT NULL AND polyline != ''",
+      "SELECT id, polyline FROM rides WHERE polyline IS NOT NULL AND polyline != ''",
     ).all();
-    const allPolylines = results.map((r: any) => r.polyline);
+    const allPolylines = results.map((r: any) => ({
+      id: r.id,
+    }));
 
     return c.html(`
       <!DOCTYPE html>
@@ -3721,20 +3733,15 @@ dashboard.get("/heatmap", async (c) => {
 
               for (let i = 0; i < total; i += batchSize) {
                   const batch = polylines.slice(i, i + batchSize);
-                  const promises = batch.map(async (str) => {
-                      let urlStr = str ? str.trim() : '';
+                  const promises = batch.map(async (item) => {
+                      const rideId = item && item.id ? item.id : '';
+                      let urlStr = rideId ? '/api/ride_file/' + encodeURIComponent(rideId) : '';
                       try {
                           let pts = [];
-                          if (urlStr.startsWith('"')) urlStr = urlStr.slice(1, -1).replace(/\\"/g, '"');
-                          
-                          if (urlStr.startsWith('[') || urlStr.startsWith('{')) {
-                              pts = JSON.parse(urlStr);
-                          } else if (urlStr.startsWith('http')) {
-                              let res = await fetch(urlStr);
+                          if (rideId) {
+                              let res = await fetch(urlStr, { cache: 'no-store' });
                               if (!res.ok) throw new Error('HTTP ' + res.status);
                               pts = await res.json();
-                          } else if (urlStr.length > 0) {
-                              pts = decodePolyline(urlStr);
                           }
                           
                           const coords = normalizeRoutePoints(pts);
@@ -3793,8 +3800,7 @@ dashboard.get("/heatmap", async (c) => {
 // 3. FEATURE: CLIENT-SIDE GPX IMPORTER
 // ==========================================
 dashboard.get("/gpx_import", async (c) => {
-  const token = getCookie(c, "gaspool_session");
-  if (!token) return c.redirect("/login");
+  if (!(await readCaptainSession(c))) return c.redirect("/login");
 
   return c.html(`
     <!DOCTYPE html>
@@ -3960,11 +3966,10 @@ dashboard.get("/gpx_import", async (c) => {
 // 4. FEATURE: STRAVA SYNC (OAuth 2.0 FULL)
 // ==========================================
 dashboard.get("/sync_strava", async (c) => {
-  const token = getCookie(c, "gaspool_session");
-  if (!token) return c.redirect("/login");
+  if (!(await readCaptainSession(c))) return c.redirect("/login");
 
   if (c.req.query("reset_api")) {
-    deleteCookie(c, "strava_creds");
+    deleteCookie(c, "strava_creds", { path: "/" });
     return c.redirect("/sync_strava");
   }
 
@@ -3973,6 +3978,12 @@ dashboard.get("/sync_strava", async (c) => {
 
   if (c.req.query("code") && creds) {
     const code = c.req.query("code") as string;
+    const returnedState = String(c.req.query("state") || "");
+    const expectedState = String(getCookie(c, "strava_oauth_state") || "");
+    if (!returnedState || !expectedState || returnedState !== expectedState) {
+      return c.redirect("/sync_strava");
+    }
+    deleteCookie(c, "strava_oauth_state", { path: "/" });
     try {
       const res = await fetch("https://www.strava.com/oauth/token", {
         method: "POST",
@@ -3990,6 +4001,8 @@ dashboard.get("/sync_strava", async (c) => {
         setCookie(c, "strava_creds", JSON.stringify(creds), {
           httpOnly: true,
           secure: true,
+          sameSite: "Strict",
+          path: "/",
         });
         return c.redirect("/sync_strava?status=success");
       }
@@ -3997,6 +4010,18 @@ dashboard.get("/sync_strava", async (c) => {
   }
 
   const isSuccess = c.req.query("status") === "success";
+  const oauthState = creds && !creds.token
+    ? crypto.randomUUID()
+    : "";
+  if (oauthState) {
+    setCookie(c, "strava_oauth_state", oauthState, {
+      httpOnly: true,
+      secure: true,
+      sameSite: "Strict",
+      path: "/",
+      maxAge: 600,
+    });
+  }
 
   return c.html(`
     <!DOCTYPE html>
@@ -4049,7 +4074,7 @@ dashboard.get("/sync_strava", async (c) => {
                 <a href="?reset_api=1" class="btn btn-secondary">RESET API KEY</a>
                 <script>
                     const redirectUri = window.location.origin + window.location.pathname;
-                    document.getElementById('stravaLink').href = 'https://www.strava.com/oauth/authorize?client_id=${creds.client_id}&redirect_uri=' + encodeURIComponent(redirectUri) + '&response_type=code&scope=activity:read_all';
+                    document.getElementById('stravaLink').href = 'https://www.strava.com/oauth/authorize?client_id=' + encodeURIComponent(${jsonForScript(String(creds.client_id || ""))}) + '&redirect_uri=' + encodeURIComponent(redirectUri) + '&response_type=code&scope=activity:read_all&state=' + encodeURIComponent(${jsonForScript(oauthState)});
                 </script>
             `
                   : `
@@ -4072,6 +4097,8 @@ dashboard.get("/sync_strava", async (c) => {
 });
 
 dashboard.post("/sync_strava", async (c) => {
+  if (!(await readCaptainSession(c))) return c.redirect("/login");
+
   const body = await c.req.parseBody();
 
   if (body["action"] === "setup") {
@@ -4082,7 +4109,7 @@ dashboard.post("/sync_strava", async (c) => {
         client_id: body["client_id"],
         client_secret: body["client_secret"],
       }),
-      { secure: true, httpOnly: true },
+      { secure: true, httpOnly: true, sameSite: "Strict", path: "/" },
     );
     return c.redirect("/sync_strava");
   }
@@ -4148,6 +4175,7 @@ dashboard.post("/sync_strava", async (c) => {
           }
           if (activities.length < 30) break;
           page++;
+          if (page > 20) break;
         }
         return c.html(`
               <body style="background:#0a0a12; color:#fff; font-family:sans-serif; text-align:center; padding-top:100px;">
@@ -4208,7 +4236,10 @@ dashboard.get("/:username", async (c, next) => {
   `,
     ).first();
     const { results: rides } = await c.env.DB.prepare(
-      "SELECT * FROM rides WHERE is_public = 1 ORDER BY start_date DESC LIMIT 10",
+      `SELECT id, name, start_date, distance, moving_time, total_elevation_gain,
+              average_speed, max_speed, polyline, activity_type, participants,
+              avg_temp, source, planned_route_id, is_public
+       FROM rides WHERE is_public = 1 ORDER BY start_date DESC LIMIT 10`,
     ).all();
 
     return c.html(`
@@ -4220,6 +4251,7 @@ dashboard.get("/:username", async (c, next) => {
         <meta name="viewport" content="width=device-width, initial-scale=1.0">
         <title>${publicProfile.name} on Gaspool</title>
         <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css">
+        <script src="/assets/map-notice.js"></script>
         <style>
           :root { --primary: #FF5F00; --bg: #0a0a12; --card: rgba(255,255,255,0.05); }
           * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
@@ -4317,6 +4349,21 @@ dashboard.get("/:username", async (c, next) => {
           let curP = 1;
           let publicMap = null;
           let publicMapLayers = [];
+          function showMapFailure(containerId, rawUrl, err) {
+              const el = document.getElementById(containerId);
+              if (!el) return;
+              if (window.MapNotice && typeof window.MapNotice.showMapNotice === 'function') {
+                  window.MapNotice.showMapNotice(el, window.MapNotice.mapLoadFailureMessage(rawUrl, err));
+                  return;
+              }
+              alert('Peta jejak tidak bisa dimuat. Angka aktivitas ini tetap aman dan tersimpan.');
+          }
+          function clearMapFailure(containerId) {
+              const el = document.getElementById(containerId);
+              if (el && window.MapNotice && typeof window.MapNotice.clearMapNotice === 'function') {
+                  window.MapNotice.clearMapNotice(el);
+              }
+          }
 		  function escapeHTML(str) {
 
   return String(str || '')
@@ -4373,7 +4420,7 @@ dashboard.get("/:username", async (c, next) => {
               });
           }
 
-          async function readRoutePoints(raw) {
+          async function readRoutePoints(raw, rideId) {
               let pts = [];
               let urlStr = typeof raw === 'string' ? raw.trim() : '';
               if (!urlStr) return [];
@@ -4382,8 +4429,9 @@ dashboard.get("/:username", async (c, next) => {
                   catch { urlStr = urlStr.slice(1, -1).replace(/\\"/g, '"'); }
               }
               if (urlStr.startsWith('[') || urlStr.startsWith('{')) pts = JSON.parse(urlStr);
-              else if (urlStr.startsWith('http')) {
-                  const res = await fetch(urlStr, { cache: 'no-store' });
+              else if (rideId || urlStr.startsWith('http') || urlStr.startsWith('/')) {
+                  const res = await fetch(rideId ? '/api/ride_file/' + encodeURIComponent(rideId) : urlStr, { cache: 'no-store' });
+                  if (!res.ok) throw new Error('HTTP ' + res.status);
                   pts = await res.json();
               } else pts = decodePolyline(urlStr);
               return normalizeRoutePoints(pts);
@@ -4411,7 +4459,7 @@ dashboard.get("/:username", async (c, next) => {
               publicMapLayers = [];
 
               try {
-                  const pts = await readRoutePoints(ride.polyline || '');
+                  const pts = await readRoutePoints(ride.polyline || '', ride.id);
                   if (pts.length > 1) {
                       clearMapFailure('public-map-modal');
                       const line = L.polyline(pts, { color: '#FF5F00', weight: 5 }).addTo(publicMap);
@@ -4477,8 +4525,7 @@ dashboard.get("/:username", async (c, next) => {
  * failure mode, and code that has to be kept in sync for no benefit.
  */
 dashboard.get("/calendar", async (c) => {
-  const token = getCookie(c, "gaspool_session");
-  if (!token) return c.redirect("/login");
+  if (!(await readCaptainSession(c))) return c.redirect("/login");
 
   try {
     const { results } = await c.env.DB.prepare(

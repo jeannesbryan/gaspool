@@ -224,6 +224,11 @@ const main = async () => {
   check("B2 public_rides omits private notes", !("notes" in firstRide), JSON.stringify(Object.keys(firstRide)));
   check("B2 public_rides still exposes fields the page needs", ["id", "name", "distance", "polyline"].every((k) => k in firstRide));
   check("B2 private note text absent from the raw response", !publicRides.text.includes("MUST NOT LEAK"));
+  check(
+    "public_rides does not leak the R2 object URL",
+    !publicRides.text.includes("pub-test.invalid"),
+    publicRides.text.slice(0, 240),
+  );
 
   // --- B4: weather input validation ---------------------------------------
   const badWeather = await get("/api/weather?lat=&lng=");
@@ -247,7 +252,10 @@ const main = async () => {
   // Link /radar/<room> can be opened without logging in, and a Peleton room
   // name is chosen by its owner, so a guessable name leaks live location. A
   // solo broadcast therefore has to use an unguessable token.
-  const liveStart = await postJson("/api/live_start", { user: "captain" });
+  const anonLive = await postJson("/api/live_start", { user: "captain" });
+  checkEqual("live_start rejects an anonymous caller", anonLive.res.status, 401);
+
+  const liveStart = await postJson("/api/live_start", { user: "captain" }, token);
   const livePayload = JSON.parse(liveStart.text);
   const liveToken = String(livePayload.token || "");
 
@@ -267,7 +275,7 @@ const main = async () => {
     `token=${liveToken}`,
   );
 
-  const secondLive = await postJson("/api/live_start", { user: "captain" });
+  const secondLive = await postJson("/api/live_start", { user: "captain" }, token);
   const secondToken = String(JSON.parse(secondLive.text).token || "");
   check(
     "B10 two broadcasts never share a token",
@@ -703,7 +711,7 @@ const main = async () => {
   // outside [A-Za-z0-9_-], so "Smoke Rider" is stored as "SmokeRider" and a
   // comparison using spaces would fail for the wrong reason.
   const soloUser = "SmokeRider";
-  const soloStart = readJson(await postJson("/api/live_start", { user: soloUser }));
+  const soloStart = readJson(await postJson("/api/live_start", { user: soloUser }, token));
   const soloToken = String(soloStart.token || "");
   check("B20 live_start returns a token used as the radar room", Boolean(soloToken));
 
@@ -1284,6 +1292,85 @@ const main = async () => {
 
   const freshAddress = await postJson("/login", { email: "a@b.c", password: "x" });
   check("B7 a fresh address is not blocked", freshAddress.res.status !== 429, `status ${freshAddress.res.status}`);
+
+  // --- hardening after the audit ------------------------------------------
+  await seededDb(`
+INSERT INTO rides ${RIDE_COLUMNS} VALUES
+  (9002, 'Private Ride', 8.00, 1200, 24.00, 28.0, 40.0, 27, '[]',
+   '2026-07-04T04:56:16.000Z', 'https://pub-test.invalid/gaspool/ride_2.json',
+   'ride', 'GASPOOL', NULL, 0, 'PRIVATE NOTE ON PRIVATE RIDE');
+`);
+
+  const fakeCookie = { headers: { cookie: "gaspool_session=not-a-real-jwt" } };
+  const fakeHeat = await get("/heatmap", fakeCookie);
+  check(
+    "fake session cookie cannot open /heatmap",
+    fakeHeat.res.status === 302 && (fakeHeat.res.headers.get("location") || "").includes("/login"),
+    `status ${fakeHeat.res.status}`,
+  );
+
+  const anonPrivate = await get("/detail/9002");
+  checkEqual("anonymous visitor cannot open a private activity", anonPrivate.res.status, 404);
+  check(
+    "private activity note stays off the guest detail page",
+    !anonPrivate.text.includes("PRIVATE NOTE ON PRIVATE RIDE"),
+  );
+
+  const anonPublic = await get("/detail/1");
+  checkEqual("anonymous visitor can open a public activity", anonPublic.res.status, 200);
+  check(
+    "public detail page hides private notes from guests",
+    !anonPublic.text.includes("PRIVATE NOTE THAT MUST NOT LEAK"),
+  );
+
+  const injected = await get("/record?type=%3Cscript%3E&room=%22%3E%3Cscript%3E");
+  const roomLine = (injected.text.match(/const roomID = [^;]+;/) || ["(roomID missing)"])[0];
+  check(
+    "record page does not echo raw type/room query values",
+    injected.res.status === 200 &&
+      roomLine === 'const roomID = "SCRIPT";' &&
+      !injected.text.includes("<script>alert") &&
+      !injected.text.includes('"><SCRIPT>'),
+    `status ${injected.res.status}; ${roomLine}`,
+  );
+  check(
+    "record page sanitizes activity type to a known value",
+    injected.text.includes("Gaspool Record: RIDE"),
+    "type query was not forced onto the allowlist",
+  );
+
+  const radarXss = await get("/radar/%3Cscript%3Ealert(1)%3C/script%3E");
+  check(
+    "radar page rejects or sanitizes a hostile room name",
+    radarXss.res.status === 400 ||
+      (!radarXss.text.includes("<script>alert") && !radarXss.text.includes("alert(1)")),
+    `status ${radarXss.res.status}`,
+  );
+
+  const badSave = await postJson(
+    "/api/save_ride",
+    {
+      uuid: "bad uuid!",
+      chunk_index: 0,
+      total_chunks: 1,
+      points: [{ lat: -7.2, lng: 112.7 }],
+      name: "Bad UUID",
+      distance: 1,
+      duration: 60,
+    },
+    token,
+  );
+  checkEqual("save_ride rejects an unsafe uuid", badSave.res.status, 400);
+
+  const privateFile = await get("/api/ride_file/9002");
+  checkEqual("anonymous visitor cannot download a private ride file", privateFile.res.status, 404);
+
+  const logoutGet = await get("/logout", { redirect: "manual" });
+  check(
+    "GET /logout no longer clears the session by itself",
+    logoutGet.res.status === 302 && (logoutGet.res.headers.get("location") || "").includes("/"),
+    `status ${logoutGet.res.status}`,
+  );
 };
 
 main()

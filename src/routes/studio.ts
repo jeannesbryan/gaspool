@@ -1,7 +1,8 @@
 import { Hono } from "hono";
-import { getCookie } from "hono/cookie";
 import { Bindings } from "../index";
 import { FAVICON_LINKS } from "../favicon";
+import { readCaptainSession } from "../session";
+import { sanitizeActivityType } from "../sanitize";
 
 const studio = new Hono<{ Bindings: Bindings }>();
 
@@ -9,8 +10,8 @@ const studio = new Hono<{ Bindings: Bindings }>();
 // 1. STUDIO FLEXING (SHARE MAP, STATS & GPX)
 // ==========================================
 studio.get("/detail/:id", async (c) => {
-  const token = getCookie(c, "gaspool_session");
-  const isGuest = !token; // Status Tamu
+  const captain = await readCaptainSession(c);
+  const isGuest = !captain; // Status Tamu
 
   const id = c.req.param("id");
 
@@ -20,8 +21,11 @@ studio.get("/detail/:id", async (c) => {
       .first();
 
     if (!ride) return c.text("Aktivitas tidak ditemukan!", 404);
+    if (isGuest && Number(ride.is_public) !== 1) {
+      return c.text("Aktivitas tidak ditemukan!", 404);
+    }
 
-    const type = ride.activity_type || "ride";
+    const type = String(sanitizeActivityType(ride.activity_type));
     const isPace = type === "run" || type === "walk" || type === "hike";
 
     let barengLabel = "Gowes Bareng";
@@ -69,7 +73,7 @@ studio.get("/detail/:id", async (c) => {
         .replace(/'/g, "&#39;");
 
     const safeRideName = escapeHTML(ride.name || "Aktivitas");
-    const safeRideNotes = escapeHTML(ride.notes || "");
+    const safeRideNotes = isGuest ? "" : escapeHTML(ride.notes || "");
 
     const safeGPXName = String(ride.name || "Aktivitas")
       .replace(/&/g, "&amp;")
@@ -94,7 +98,7 @@ studio.get("/detail/:id", async (c) => {
       <head>
       ${FAVICON_LINKS}
           <meta charset="UTF-8">
-          <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+          <meta name="viewport" content="width=device-width, initial-scale=1.0">
           <title>Detail Aktivitas - Gaspool</title>
 
           <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
@@ -1320,7 +1324,7 @@ studio.get("/detail/:id", async (c) => {
               maxZoom: 19
           }).addTo(map);
 
-          const rawUrl = ${JSON.stringify(ride.polyline || "")};
+          const rawUrl = ${JSON.stringify("/api/ride_file/" + id)};
           const currentRideId = ${JSON.stringify(id)};
           const activityType = ${JSON.stringify(type)};
           const canLoadMatches = ${isGuest ? "false" : "true"};
@@ -1564,7 +1568,7 @@ studio.get("/detail/:id", async (c) => {
 
                   if (urlStr.startsWith('[') || urlStr.startsWith('{')) {
                       pts = JSON.parse(urlStr);
-                  } else if (urlStr.startsWith('http')) {
+                  } else if (urlStr.startsWith('http') || urlStr.startsWith('/')) {
                       const res = await fetch(urlStr, { cache: 'no-store' });
 
                       if (!res.ok) {
@@ -2785,9 +2789,7 @@ studio.get("/detail/:id", async (c) => {
 // 2. VIDEO FLEXING (FULL Cinematic Satellite)
 // ==========================================
 studio.get("/video_flex/:id", async (c) => {
-  const token = getCookie(c, "gaspool_session");
-
-  if (!token) return c.redirect("/login");
+  if (!(await readCaptainSession(c))) return c.redirect("/login");
 
   const id = c.req.param("id");
 
@@ -2798,7 +2800,7 @@ studio.get("/video_flex/:id", async (c) => {
 
     if (!ride) return c.text("Aktivitas tidak ditemukan!", 404);
 
-    const type = ride.activity_type || "ride";
+    const type = String(sanitizeActivityType(ride.activity_type));
     const isPace = type === "run" || type === "walk" || type === "hike";
 
     let participants: any[] = [];
@@ -2831,7 +2833,7 @@ studio.get("/video_flex/:id", async (c) => {
       <head>
       ${FAVICON_LINKS}
           <meta charset="UTF-8">
-          <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+          <meta name="viewport" content="width=device-width, initial-scale=1.0">
           <title>Gaspool Cinema: ${safeRideName}</title>
 
           <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
@@ -3242,7 +3244,7 @@ studio.get("/video_flex/:id", async (c) => {
       <script src="/assets/map-notice.js"></script>
 
       <script>
-          const rawUrl = ${JSON.stringify(ride.polyline || "")};
+          const rawUrl = ${JSON.stringify("/api/ride_file/" + id)};
           const totalDistTarget = ${parseFloat(ride.distance || 0)};
           const totalElevTarget = ${Math.round(ride.total_elevation_gain || 0)};
           const movingTimeTarget = ${parseInt(ride.moving_time || 0)};
@@ -3515,7 +3517,7 @@ function spreadPeletonMarkers(baseLatLng) {
 
                   if (urlStr.startsWith('[') || urlStr.startsWith('{')) {
                       payload = JSON.parse(urlStr);
-                  } else if (urlStr.startsWith('http')) {
+                  } else if (urlStr.startsWith('http') || urlStr.startsWith('/')) {
                       const res = await fetch(urlStr, { cache: 'no-store' });
 
                       if (!res.ok) {

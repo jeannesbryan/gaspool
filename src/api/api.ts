@@ -1,9 +1,14 @@
 import { Hono } from "hono";
-import { getCookie } from "hono/cookie";
 import { csrf } from "hono/csrf";
 import { Bindings } from "../index";
-import { verify } from "hono/jwt";
-import { getR2PublicBaseUrl, getR2PublicHostname } from "../config";
+import { getR2PublicBaseUrl, getR2PublicHostname, isAllowedR2PublicUrl } from "../config";
+import { readCaptainSession } from "../session";
+import {
+  sanitizeActivityType,
+  sanitizeChunkUuid,
+  sanitizeRideName,
+  sanitizeRoomId as sanitizeRoomIdShared,
+} from "../sanitize";
 // Activity Doctor statistics live in their own module so they can be tested
 // without booting Worker/D1/R2. Its rules (one set of segments for distance and
 // time, real time differences, second accounting that loses nothing) are
@@ -81,18 +86,21 @@ const getPublicProfileSlug = (env: Bindings) =>
 // || "")`. Tipenya `unknown`, bukan `string`, karena pemanggilnya adalah body
 // JSON dari klien yang belum divalidasi — dengan `string`, typecheck hanya akan
 // memaksa cast di setiap call site tanpa menambah pemeriksaan apa pun.
-const sanitizeRoomId = (value: unknown) =>
-  String(value || "")
-    .trim()
-    .toUpperCase()
-    .replace(/[^A-Z0-9_-]/g, "")
-    .slice(0, 48);
+const sanitizeRoomId = sanitizeRoomIdShared;
 
 const sanitizeRadioUser = (value: unknown) =>
   String(value || "")
     .trim()
     .replace(/[^a-zA-Z0-9_-]/g, "")
     .slice(0, 32) || "user";
+
+const publicRidePolylineRef = (ride: { id?: unknown; polyline?: unknown }) => {
+  const raw = String(ride?.polyline || "").trim();
+  if (!raw) return "";
+  if (raw.startsWith("[") || raw.startsWith("{")) return raw;
+  if (!raw.startsWith("http")) return raw;
+  return `/api/ride_file/${ride.id}`;
+};
 
 // Reading a KV value must not bring the whole request down just because one
 // entry is corrupt or was written in an unexpected shape.
@@ -102,6 +110,48 @@ const parseRadarEntry = (value: string | null) => {
     return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : {};
   } catch {
     return {};
+  }
+};
+
+const getClientIp = (c: any) => {
+  const header = c.req.header("cf-connecting-ip") || "";
+  return String(header).trim() || "unknown";
+};
+
+const enforcePublicRateLimit = async (
+  c: any,
+  bucket: string,
+  maxAttempts: number,
+  windowMs: number,
+) => {
+  const ip = getClientIp(c);
+  const key = `RL:${bucket}:${ip}`;
+  const now = Date.now();
+
+  try {
+    const raw = await c.env.GASPOOL_RADAR.get(key);
+    const parsed = raw ? JSON.parse(raw) : null;
+    const windowStart = Number(parsed?.window_start || 0);
+    const attempts = Number(parsed?.attempts || 0);
+    const withinWindow = windowStart && now - windowStart <= windowMs;
+    const nextAttempts = withinWindow ? attempts + 1 : 1;
+
+    if (withinWindow && attempts >= maxAttempts) {
+      return false;
+    }
+
+    await c.env.GASPOOL_RADAR.put(
+      key,
+      JSON.stringify({
+        attempts: nextAttempts,
+        window_start: withinWindow ? windowStart : now,
+      }),
+      { expirationTtl: Math.max(60, Math.ceil(windowMs / 1000)) },
+    );
+    return true;
+  } catch (error) {
+    console.warn("Rate limit publik tidak bisa dicatat:", error);
+    return true;
   }
 };
 
@@ -336,13 +386,26 @@ const readPlannedRouteWithData = async (env: Bindings, routeId: number) => {
 
   if (!route) return null;
 
-  const routeRes = await fetch(route.route_url);
-
-  if (!routeRes.ok) {
-    throw new Error("Metadata ada, tapi file rute gagal dibaca dari R2.");
+  if (!isAllowedR2PublicUrl(route.route_url, env)) {
+    throw new Error("Alamat file rute tidak diizinkan.");
   }
 
-  const data = await routeRes.json();
+  const objectKey = getRideObjectKeyFromPolyline(route.route_url, env);
+  let data: any = null;
+  if (objectKey) {
+    const object = await env.R2_BUCKET.get(objectKey);
+    if (object) data = JSON.parse(await object.text());
+  }
+
+  if (!data) {
+    const routeRes = await fetch(route.route_url);
+
+    if (!routeRes.ok) {
+      throw new Error("Metadata ada, tapi file rute gagal dibaca dari R2.");
+    }
+
+    data = await routeRes.json();
+  }
 
   return {
     ...route,
@@ -732,7 +795,10 @@ const normalizeCoordinateList = (value: any): RoutePoint[] => {
     .filter(Boolean) as RoutePoint[];
 };
 
-const loadRideCoordinates = async (polyline: string): Promise<RoutePoint[]> => {
+const loadRideCoordinates = async (
+  polyline: string,
+  env?: Bindings,
+): Promise<RoutePoint[]> => {
   const raw = String(polyline || "").trim();
 
   if (!raw) return [];
@@ -743,6 +809,14 @@ const loadRideCoordinates = async (polyline: string): Promise<RoutePoint[]> => {
     }
 
     if (raw.startsWith("http")) {
+      if (!isAllowedR2PublicUrl(raw, env)) return [];
+      const objectKey = getRideObjectKeyFromPolyline(raw, env);
+      if (objectKey && env?.R2_BUCKET) {
+        const object = await env.R2_BUCKET.get(objectKey);
+        if (object) {
+          return normalizeCoordinateList(await object.json());
+        }
+      }
       const response = await fetch(raw);
       if (!response.ok) return [];
       return normalizeCoordinateList(await response.json());
@@ -2728,6 +2802,7 @@ const getSegmentEfforts = async (
   db: D1Database,
   segment: PersonalSegmentRecord,
   limit = 10,
+  env?: Bindings,
 ) => {
   const { results } = await db
     .prepare(
@@ -2745,7 +2820,10 @@ const getSegmentEfforts = async (
   const efforts: any[] = [];
 
   for (const ride of results || []) {
-    const points = await loadRideCoordinates(String((ride as any).polyline || ""));
+    const points = await loadRideCoordinates(
+      String((ride as any).polyline || ""),
+      env,
+    );
     const effort = buildSegmentEffort(segment, ride, points);
     if (effort) efforts.push(effort);
   }
@@ -2864,9 +2942,9 @@ api.use("*", csrf());
 
 // Middleware to protect the API (only Kapten can Save, Edit, Delete)
 const protectAPI = async (c: any, next: any) => {
-  const token = getCookie(c, "gaspool_session");
+  const session = await readCaptainSession(c);
 
-  if (!token) {
+  if (!session) {
     return c.json(
       {
         success: false,
@@ -2876,19 +2954,8 @@ const protectAPI = async (c: any, next: any) => {
     );
   }
 
-  try {
-    await verify(token, c.env.JWT_SECRET, "HS256");
-
-    await next();
-  } catch {
-    return c.json(
-      {
-        success: false,
-        message: "Invalid session",
-      },
-      401,
-    );
-  }
+  c.set("captain", session);
+  await next();
 };
 
 // 1a. Geocoding: look up a location via OpenRouteService, API key stays on the server
@@ -2922,8 +2989,13 @@ api.get("/geocode", protectAPI, async (c) => {
       api_key: c.env.ORS_API_KEY,
       text: q,
       size: "8",
-      "boundary.country": "ID",
     });
+    const geocodeCountry = String(c.env.GEOCODE_COUNTRY || "")
+      .trim()
+      .toUpperCase();
+    if (/^[A-Z]{2}$/.test(geocodeCountry)) {
+      params.set("boundary.country", geocodeCountry);
+    }
 
     if (
       Number.isFinite(lat) &&
@@ -2947,14 +3019,13 @@ api.get("/geocode", protectAPI, async (c) => {
     );
 
     if (!orsRes.ok) {
-      const details = await orsRes.text();
+      console.warn("Geocoder upstream error:", orsRes.status, await orsRes.text());
 
       return c.json(
         {
           success: false,
           message: "Geocoder gagal mencari lokasi.",
           status: orsRes.status,
-          details: details.slice(0, 500),
         },
         502,
       );
@@ -3092,6 +3163,11 @@ api.get("/rides", protectAPI, async (c) => {
         .all(),
     ]);
 
+    const rideRows = (rides.results || []).map((ride: any) => ({
+      ...ride,
+      polyline: publicRidePolylineRef(ride),
+    }));
+
     return c.json({
       success: true,
       stats,
@@ -3101,7 +3177,7 @@ api.get("/rides", protectAPI, async (c) => {
       },
       calendar_month: safeCalendarMonth,
       calendar: calendar.results || [],
-      rides: rides.results || [],
+      rides: rideRows,
     });
   } catch (e) {
     return c.json({ success: false, error: "Database error" }, 500);
@@ -3404,14 +3480,13 @@ api.post("/route_plan", protectAPI, async (c) => {
     );
 
     if (!orsRes.ok) {
-      const details = await orsRes.text();
+      console.warn("Routing upstream error:", orsRes.status, await orsRes.text());
 
       return c.json(
         {
           success: false,
           message: "Routing provider gagal membuat rute.",
           status: orsRes.status,
-          details: details.slice(0, 500),
         },
         502,
       );
@@ -3655,19 +3730,38 @@ api.get("/route_plan/:id/gpx", protectAPI, async (c) => {
       );
     }
 
-    const routeRes = await fetch(route.route_url);
-
-    if (!routeRes.ok) {
+    if (!isAllowedR2PublicUrl(route.route_url, c.env)) {
       return c.json(
         {
           success: false,
-          message: "Metadata ada, tapi file rute gagal dibaca dari R2.",
+          message: "Alamat file rute tidak diizinkan.",
         },
-        502,
+        400,
       );
     }
 
-    const data = await routeRes.json();
+    const objectKey = getRideObjectKeyFromPolyline(route.route_url, c.env);
+    let data: any = null;
+    if (objectKey) {
+      const object = await c.env.R2_BUCKET.get(objectKey);
+      if (object) data = JSON.parse(await object.text());
+    }
+
+    if (!data) {
+      const routeRes = await fetch(route.route_url);
+
+      if (!routeRes.ok) {
+        return c.json(
+          {
+            success: false,
+            message: "Metadata ada, tapi file rute gagal dibaca dari R2.",
+          },
+          502,
+        );
+      }
+
+      data = await routeRes.json();
+    }
     const gpx = buildRoutePlanGPX(route, data);
     const safeName =
       String(route.name || "gaspool-route")
@@ -3938,6 +4032,7 @@ api.delete("/route_plan/:id", protectAPI, async (c) => {
 
 // 2. Save a New Recording (Save Ride Chunking) to R2 and D1
 api.post("/save_ride", protectAPI, async (c) => {
+  let heldLockKey = "";
   try {
     const b = await c.req.json<RideSaveBody>();
     const {
@@ -3994,32 +4089,82 @@ api.post("/save_ride", protectAPI, async (c) => {
         ? 1
         : 0;
 
-    if (!uuid || chunk_index === undefined) {
+    const safeUuid = sanitizeChunkUuid(uuid);
+    const chunkIndex = Number(chunk_index);
+    const totalChunks = Number(total_chunks);
+    const pointList = Array.isArray(points) ? points : [];
+
+    if (
+      !safeUuid ||
+      !Number.isInteger(chunkIndex) ||
+      !Number.isInteger(totalChunks) ||
+      totalChunks < 1 ||
+      totalChunks > 200 ||
+      chunkIndex < 0 ||
+      chunkIndex >= totalChunks
+    ) {
       return c.json(
         { success: false, message: "Format chunk tidak valid!" },
         400,
       );
     }
 
+    if (pointList.length > 2000) {
+      return c.json(
+        { success: false, message: "Chunk terlalu besar." },
+        413,
+      );
+    }
+
+    const doneKey = `SAVE_DONE:${safeUuid}`;
+    const alreadySaved = await c.env.GASPOOL_RADAR.get(doneKey);
+    if (alreadySaved) {
+      return c.json({
+        success: true,
+        message: "Aktivitas ini sudah tersimpan.",
+        ride_id: Number(alreadySaved) || null,
+      });
+    }
+
     // Store the chunk in temporary KV transit space. Give it a 1 day expiry (86400 seconds)
     await c.env.GASPOOL_RADAR.put(
-      `CHUNK:${uuid}:${chunk_index}`,
-      JSON.stringify(points || []),
+      `CHUNK:${safeUuid}:${chunkIndex}`,
+      JSON.stringify(pointList),
       { expirationTtl: 86400 },
     );
 
     // Check whether this is the last chunk that was sent
-    if (chunk_index === total_chunks - 1) {
+    if (chunkIndex === totalChunks - 1) {
+      const lockKey = `SAVE_LOCK:${safeUuid}`;
+      const existingLock = await c.env.GASPOOL_RADAR.get(lockKey);
+      if (existingLock) {
+        return c.json(
+          {
+            success: false,
+            waiting: true,
+            message: "Penyimpanan aktivitas sedang diproses.",
+          },
+          409,
+        );
+      }
+
+      await c.env.GASPOOL_RADAR.put(lockKey, "1", { expirationTtl: 120 });
+      heldLockKey = lockKey;
+
       // Make sure every chunk has arrived
-      for (let i = 0; i < total_chunks; i++) {
-        const exists = await c.env.GASPOOL_RADAR.get(`CHUNK:${uuid}:${i}`);
+      for (let i = 0; i < totalChunks; i++) {
+        const exists = await c.env.GASPOOL_RADAR.get(`CHUNK:${safeUuid}:${i}`);
 
         if (!exists) {
-          return c.json({
-            success: true,
-            waiting: true,
-            message: "Menunggu chunk lain tiba...",
-          });
+          await c.env.GASPOOL_RADAR.delete(lockKey);
+          return c.json(
+            {
+              success: false,
+              waiting: true,
+              message: "Menunggu chunk lain tiba...",
+            },
+            409,
+          );
         }
       }
 
@@ -4027,14 +4172,11 @@ api.post("/save_ride", protectAPI, async (c) => {
       const mergedChunks: any[] = [];
 
       // Pull every chunk out of KV and merge them
-      for (let i = 0; i < total_chunks; i++) {
-        const chunkData = await c.env.GASPOOL_RADAR.get(`CHUNK:${uuid}:${i}`);
+      for (let i = 0; i < totalChunks; i++) {
+        const chunkData = await c.env.GASPOOL_RADAR.get(`CHUNK:${safeUuid}:${i}`);
 
         if (chunkData) {
           mergedChunks.push(...JSON.parse(chunkData));
-
-          // Clean the chunks out of KV
-          await c.env.GASPOOL_RADAR.delete(`CHUNK:${uuid}:${i}`);
         }
       }
 
@@ -4044,6 +4186,7 @@ api.post("/save_ride", protectAPI, async (c) => {
       );
 
       if (fullPolyline.length === 0) {
+        await c.env.GASPOOL_RADAR.delete(lockKey);
         return c.json(
           {
             success: false,
@@ -4092,7 +4235,7 @@ api.post("/save_ride", protectAPI, async (c) => {
         nutrition_summary: nutritionSummary,
         signal_logs: signalLogs,
         metadata: {
-          activity_type: activity_type || "ride",
+          activity_type: sanitizeActivityType(activity_type),
           distance_km: storedDistanceKm,
           moving_time: duration || 0,
           // Derived stats are stored too. D1 holds the same numbers, but
@@ -4156,37 +4299,62 @@ api.post("/save_ride", protectAPI, async (c) => {
     )
     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`;
 
-      await c.env.DB.prepare(query)
-        .bind(
-          name || "Aktivitas",
-          storedDistanceKm,
-          duration || 0,
-          avgSpeed,
-          b.max_speed || 0,
-          storedElevationM,
-          avg_temp || 0,
-          b.participants ? JSON.stringify(b.participants) : "[]",
-          startDateIso,
-          publicUrl,
-          activity_type || "ride",
-          b.source || "GASPOOL",
-          Number.isFinite(plannedRouteId) ? plannedRouteId : null,
-          isPublic,
-        )
-        .run();
+      try {
+        const insert = await c.env.DB.prepare(query)
+          .bind(
+            sanitizeRideName(name),
+            storedDistanceKm,
+            duration || 0,
+            avgSpeed,
+            b.max_speed || 0,
+            storedElevationM,
+            avg_temp || 0,
+            b.participants ? JSON.stringify(b.participants) : "[]",
+            startDateIso,
+            publicUrl,
+            sanitizeActivityType(activity_type),
+            b.source || "GASPOOL",
+            Number.isFinite(plannedRouteId) ? plannedRouteId : null,
+            isPublic,
+          )
+          .run();
 
-      return c.json({
-        success: true,
-        message: "Data rute utuh berhasil mendarat di awan!",
-      });
+        const rideId = Number(insert.meta?.last_row_id || 0);
+
+        await c.env.GASPOOL_RADAR.put(doneKey, String(rideId || 1), {
+          expirationTtl: 86400,
+        });
+
+        for (let i = 0; i < totalChunks; i++) {
+          await c.env.GASPOOL_RADAR.delete(`CHUNK:${safeUuid}:${i}`);
+        }
+        await c.env.GASPOOL_RADAR.delete(lockKey);
+
+        return c.json({
+          success: true,
+          message: "Data rute utuh berhasil mendarat di awan!",
+          ride_id: rideId || null,
+        });
+      } catch (saveError) {
+        try {
+          await c.env.R2_BUCKET.delete(fileName);
+        } catch {}
+        await c.env.GASPOOL_RADAR.delete(lockKey);
+        throw saveError;
+      }
     }
 
     // If this is not the last chunk, report a safe status
     return c.json({
       success: true,
-      message: `Chunk ${chunk_index + 1}/${total_chunks} aman direkam.`,
+      message: `Chunk ${chunkIndex + 1}/${totalChunks} aman direkam.`,
     });
   } catch (e: any) {
+    if (heldLockKey) {
+      try {
+        await c.env.GASPOOL_RADAR.delete(heldLockKey);
+      } catch {}
+    }
     return c.json(
       {
         success: false,
@@ -4658,7 +4826,7 @@ api.get("/matched_activities/:id", protectAPI, async (c) => {
     }
 
     const currentDistanceKm = Number(current.distance || 0);
-    const currentPoints = await loadRideCoordinates(current.polyline);
+    const currentPoints = await loadRideCoordinates(current.polyline, c.env);
 
     if (currentDistanceKm <= 0 || currentPoints.length < 2) {
       return c.json({
@@ -4697,6 +4865,7 @@ api.get("/matched_activities/:id", protectAPI, async (c) => {
       const candidateDistanceKm = Number((candidate as any).distance || 0);
       const candidatePoints = await loadRideCoordinates(
         String((candidate as any).polyline || ""),
+        c.env,
       );
       const similarity = compareRouteSimilarity(
         currentPoints,
@@ -4844,7 +5013,7 @@ api.post("/segments", protectAPI, async (c) => {
       );
     }
 
-    const points = await loadRideCoordinates(String(ride.polyline || ""));
+    const points = await loadRideCoordinates(String(ride.polyline || ""), c.env);
 
     if (points.length < 3) {
       return c.json(
@@ -4928,7 +5097,7 @@ api.post("/segments", protectAPI, async (c) => {
       end_index: endIndex,
       distance_km: distanceKm,
     };
-    const efforts = await getSegmentEfforts(c.env.DB, segment, 5);
+    const efforts = await getSegmentEfforts(c.env.DB, segment, 5, c.env);
 
     return c.json({
       success: true,
@@ -5028,6 +5197,7 @@ api.get("/segments/:id/efforts", protectAPI, async (c) => {
       c.env.DB,
       segment as PersonalSegmentRecord,
       20,
+      c.env,
     );
 
     return c.json({
@@ -5068,7 +5238,7 @@ api.get("/activity_segments/:id", protectAPI, async (c) => {
       );
     }
 
-    const points = await loadRideCoordinates(String(ride.polyline || ""));
+    const points = await loadRideCoordinates(String(ride.polyline || ""), c.env);
     const { results } = await c.env.DB.prepare(
       `SELECT * FROM personal_segments
        WHERE activity_type = ?
@@ -5092,6 +5262,7 @@ api.get("/activity_segments/:id", protectAPI, async (c) => {
         c.env.DB,
         segment as PersonalSegmentRecord,
         1,
+        c.env,
       );
       const best = bestEfforts[0] || null;
 
@@ -5234,6 +5405,17 @@ api.delete("/delete_ride/:id", protectAPI, async (c) => {
       console.warn("R2 cleanup: gagal menghapus backup repair:", e);
     }
 
+    try {
+      await ensurePersonalSegmentsTable(c.env.DB);
+      await c.env.DB.prepare(
+        "DELETE FROM personal_segments WHERE source_ride_id = ?",
+      )
+        .bind(id)
+        .run();
+    } catch (e) {
+      console.warn("Gagal menghapus segmen terkait:", e);
+    }
+
     await c.env.DB.prepare("DELETE FROM rides WHERE id = ?").bind(id).run();
 
     return c.json({
@@ -5268,6 +5450,12 @@ api.delete("/delete_ride/:id", protectAPI, async (c) => {
 // the viewer correctly and so the random token is not shown on screen.
 api.post("/live_start", async (c) => {
   try {
+    if (!(await readCaptainSession(c))) {
+      return c.json({ success: false, token: "", error: "Unauthorized" }, 401);
+    }
+    if (!(await enforcePublicRateLimit(c, "live_start", 10, 60_000))) {
+      return c.json({ success: false, token: "", error: "Terlalu banyak permintaan." }, 429);
+    }
     const body = await c.req.json<LiveStartBody>().catch(() => ({} as LiveStartBody));
     const user = sanitizeRadioUser(body?.user);
     const token = createLiveShareToken();
@@ -5283,6 +5471,9 @@ api.post("/live_start", async (c) => {
 
 api.post("/radar_sync", async (c) => {
   try {
+    if (!(await enforcePublicRateLimit(c, "radar_sync", 90, 60_000))) {
+      return c.json({ success: false, message: "Terlalu banyak permintaan." }, 429);
+    }
     const { room, user, lat, lng, speed } = await c.req.json<RadarSyncBody>();
     // `room` comes from the client and is used directly as a KV prefix. Without
     // sanitising, a value like "A:B" or "\n" could write into another room's
@@ -5298,20 +5489,34 @@ api.post("/radar_sync", async (c) => {
     // participant list is read via the `room:` prefix and the user name is taken
     // from the part after the first colon: a key like `ROOM:user:trail` would be
     // read as a second participant.
+    const safeLat = Number(lat);
+    const safeLng = Number(lng);
+    const safeSpeed = Number(speed);
+    if (
+      !Number.isFinite(safeLat) ||
+      !Number.isFinite(safeLng) ||
+      safeLat < -90 ||
+      safeLat > 90 ||
+      safeLng < -180 ||
+      safeLng > 180
+    ) {
+      return c.json({ success: false, message: "Koordinat tidak valid." }, 400);
+    }
+
     const radarKey = `${safeRoom}:${safeUser}`;
     const previousEntry = parseRadarEntry(await c.env.GASPOOL_RADAR.get(radarKey));
     const trail = appendRadarTrailPoint(previousEntry.trail, {
-      lat,
-      lng,
+      lat: safeLat,
+      lng: safeLng,
       t: Date.now(),
     });
 
     await c.env.GASPOOL_RADAR.put(
       radarKey,
       JSON.stringify({
-        lat,
-        lng,
-        speed,
+        lat: safeLat,
+        lng: safeLng,
+        speed: Number.isFinite(safeSpeed) ? Math.max(0, Math.min(200, safeSpeed)) : 0,
         time: Date.now(),
         trail,
         // The trip's starting point is stored once and never shifts, so the
@@ -5326,7 +5531,10 @@ api.post("/radar_sync", async (c) => {
     const participants = await Promise.all(
       list.keys.slice(0, RADAR_MAX_PARTICIPANTS).map(async (k: { name: string }) => {
         const val = await c.env.GASPOOL_RADAR.get(k.name);
-        return { user: k.name.split(":")[1], ...parseRadarEntry(val) };
+        return {
+          user: sanitizeRadioUser(k.name.split(":")[1]),
+          ...parseRadarEntry(val),
+        };
       }),
     );
 
@@ -5337,11 +5545,14 @@ api.post("/radar_sync", async (c) => {
     const radios = await Promise.all(
       radioList.keys.slice(0, RADAR_MAX_PARTICIPANTS).map(async (k: { name: string }) => {
         const val = await c.env.GASPOOL_RADAR.get(k.name);
-        return { user: k.name.split(":")[2], ...parseRadarEntry(val) };
+        return {
+          user: sanitizeRadioUser(k.name.split(":")[2]),
+          ...parseRadarEntry(val),
+        };
       }),
     );
     const peletonRouteRaw = await c.env.GASPOOL_RADAR.get(
-      `PELETON_ROUTE:${room}`,
+      `PELETON_ROUTE:${safeRoom}`,
     );
     const peletonRoute = peletonRouteRaw ? JSON.parse(peletonRouteRaw) : null;
 
@@ -5359,6 +5570,9 @@ api.post("/radar_sync", async (c) => {
 // 6. RADIO PTT (Voice Sync) - REAL R2 & KV UPLOAD
 api.post("/radio", async (c) => {
   try {
+    if (!(await enforcePublicRateLimit(c, "radio", 20, 60_000))) {
+      return c.json({ success: false, message: "Terlalu banyak transmisi." }, 429);
+    }
     const body = await c.req.parseBody();
     const room = sanitizeRoomId(body["room"] as string);
     const rawUser = body["user"] as string;
@@ -5508,7 +5722,12 @@ api.get("/public_rides/:username", async (c) => {
     )
       .bind(lim, off)
       .all();
-    return c.json({ rides });
+    return c.json({
+      rides: (rides || []).map((ride: any) => ({
+        ...ride,
+        polyline: publicRidePolylineRef(ride),
+      })),
+    });
   } catch (e) {
     return c.json({ error: "Database error" }, 500);
   }
@@ -5516,6 +5735,9 @@ api.get("/public_rides/:username", async (c) => {
 
 // 8. RADAR SPECTATOR (Read Peleton Data Only, for Family)
 api.get("/radar_view/:room", async (c) => {
+  if (!(await enforcePublicRateLimit(c, "radar_view", 120, 60_000))) {
+    return c.json({ success: false, message: "Terlalu banyak permintaan." }, 429);
+  }
   const room = sanitizeRoomId(c.req.param("room"));
   if (!room) return c.json({ success: true, participants: [], live: null });
 
@@ -5524,7 +5746,10 @@ api.get("/radar_view/:room", async (c) => {
     const participants = await Promise.all(
       list.keys.slice(0, RADAR_MAX_PARTICIPANTS).map(async (k: { name: string }) => {
         const val = await c.env.GASPOOL_RADAR.get(k.name);
-        return { user: k.name.split(":")[1], ...parseRadarEntry(val) };
+        return {
+          user: sanitizeRadioUser(k.name.split(":")[1]),
+          ...parseRadarEntry(val),
+        };
       }),
     );
 
@@ -5541,6 +5766,9 @@ api.get("/radar_view/:room", async (c) => {
 
 // 9. WEATHER SATELLITE (Open-Meteo Proxy)
 api.get("/weather", async (c) => {
+  if (!(await enforcePublicRateLimit(c, "weather", 40, 60_000))) {
+    return c.json({ temp: null }, 429);
+  }
   // Client values are used to build the upstream URL, so they must be numbers
   // inside the coordinate range. Without this, extra parameters such as
   // "&foo=bar" would ride along to Open-Meteo through our public proxy.
@@ -5564,9 +5792,84 @@ api.get("/weather", async (c) => {
       `https://api.open-meteo.com/v1/forecast?latitude=${lat.toFixed(6)}&longitude=${lng.toFixed(6)}&current_weather=true`,
     );
     const data: any = await res.json();
-    return c.json({ temp: data.current_weather?.temperature || null });
+    const temp = Number(data.current_weather?.temperature);
+    return c.json({ temp: Number.isFinite(temp) ? temp : null });
   } catch (e) {
     return c.json({ temp: null });
+  }
+});
+
+api.get("/ride_file/:id", async (c) => {
+  const id = Number(c.req.param("id"));
+  if (!Number.isFinite(id) || id <= 0) {
+    return c.json({ success: false, message: "ID aktivitas tidak valid." }, 400);
+  }
+
+  try {
+    const ride: any = await c.env.DB.prepare(
+      "SELECT id, polyline, is_public FROM rides WHERE id = ?",
+    )
+      .bind(id)
+      .first();
+
+    if (!ride) {
+      return c.json({ success: false, message: "Aktivitas tidak ditemukan." }, 404);
+    }
+
+    const captain = await readCaptainSession(c);
+    if (!captain && Number(ride.is_public) !== 1) {
+      return c.json({ success: false, message: "Aktivitas tidak ditemukan." }, 404);
+    }
+
+    const raw = String(ride.polyline || "").trim();
+    if (!raw) {
+      return c.json({ success: false, message: "File rute kosong." }, 404);
+    }
+
+    if (raw.startsWith("[") || raw.startsWith("{")) {
+      return c.body(raw, 200, {
+        "Content-Type": "application/json; charset=utf-8",
+        "Cache-Control": "no-store",
+      });
+    }
+
+    if (!raw.startsWith("http")) {
+      return c.json({ points: decodePolyline(raw) });
+    }
+
+    if (!isAllowedR2PublicUrl(raw, c.env)) {
+      return c.json({ success: false, message: "Alamat file rute tidak diizinkan." }, 400);
+    }
+
+    const objectKey = getRideObjectKeyFromPolyline(raw, c.env);
+    if (objectKey) {
+      const object = await c.env.R2_BUCKET.get(objectKey);
+      if (object) {
+        return c.body(await object.text(), 200, {
+          "Content-Type": "application/json; charset=utf-8",
+          "Cache-Control": "no-store",
+        });
+      }
+    }
+
+    try {
+      const upstream = await fetch(raw);
+      if (!upstream.ok) {
+        return c.json({ success: false, message: "File rute gagal dibaca." }, 502);
+      }
+
+      return c.body(await upstream.text(), 200, {
+        "Content-Type": "application/json; charset=utf-8",
+        "Cache-Control": "no-store",
+      });
+    } catch {
+      return c.json({ success: false, message: "File rute gagal dibaca." }, 502);
+    }
+  } catch (e: any) {
+    return c.json(
+      { success: false, message: "File rute gagal dibaca." },
+      500,
+    );
   }
 });
 

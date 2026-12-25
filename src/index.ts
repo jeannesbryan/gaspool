@@ -2,6 +2,7 @@ import { Hono } from "hono";
 import { logger } from "hono/logger";
 import { secureHeaders } from "hono/secure-headers";
 import { getR2PublicBaseUrl } from "./config";
+import { getJwtSecret } from "./session";
 
 // Import every module/router
 import authRouter from "./routes/auth";
@@ -25,6 +26,17 @@ export type Bindings = {
   R2_PUBLIC_BASE_URL?: string;
   TURNSTILE_SITE_KEY: string;
   TURNSTILE_SECRET_KEY: string;
+  SETUP_TOKEN?: string;
+  GEOCODE_COUNTRY?: string;
+};
+
+const avatarImgSrc = (avatar?: string) => {
+  try {
+    const url = new URL(String(avatar || "").trim());
+    return url.protocol === "https:" ? [url.origin] : [];
+  } catch {
+    return [];
+  }
 };
 
 const app = new Hono<{ Bindings: Bindings }>();
@@ -35,6 +47,18 @@ const app = new Hono<{ Bindings: Bindings }>();
 
 // 1. Logger (terminal CCTV) - records every API call
 app.use("*", logger());
+
+app.use("*", async (c, next) => {
+  if (!getJwtSecret(c.env)) {
+    return c.text("JWT_SECRET belum dipasang atau terlalu pendek.", 500);
+  }
+
+  if (!getR2PublicBaseUrl(c.env)) {
+    return c.text("R2_PUBLIC_BASE_URL belum dipasang.", 500);
+  }
+
+  await next();
+});
 
 app.use("*", async (c, next) => {
   await next();
@@ -80,11 +104,15 @@ app.use("*", async (c, next) => {
         "blob:",
         "https://*.tile.openstreetmap.org", // Peta terang OpenStreetMap
         "https://server.arcgisonline.com", // Peta Satelit ArcGIS
+        ...avatarImgSrc(c.env.PUBLIC_PROFILE_AVATAR),
       ],
       fontSrc: ["'self'", "https://fonts.gstatic.com", "data:"],
       connectSrc: [
         "'self'",
-        "https:", // <-- KUNCI UTAMA (Tanpa bintang) agar list gowes tidak blank!
+        r2PublicUrl,
+        "https://unpkg.com",
+        "https://cdnjs.cloudflare.com",
+        "https://challenges.cloudflare.com",
         "http://localhost:*",
       ],
       frameSrc: [

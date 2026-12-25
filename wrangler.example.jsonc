@@ -92,8 +92,8 @@
     // served from it, and it is also added to the Content-Security-Policy
     // media-src list so the browser will play the recordings.
     //
-    // If you leave it out you inherit the original author's bucket address,
-    // which means your saved routes will link to someone else's bucket.
+    // Required. If you leave it out the Worker refuses to start, instead of
+    // linking saved routes to someone else's bucket.
     // Example: "https://pub-xxxxxxxxxxxxxxxxxxxxxxxxxxxx.r2.dev"
     "R2_PUBLIC_BASE_URL": "YOUR_R2_PUBLIC_BUCKET_URL"
   }
@@ -105,4 +105,5 @@
   // npx wrangler secret put JWT_SECRET
   // npx wrangler secret put TURNSTILE_SECRET_KEY
   // npx wrangler secret put ORS_API_KEY
+  // npx wrangler secret put SETUP_TOKEN
 }

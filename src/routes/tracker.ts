@@ -1,9 +1,14 @@
 import { Hono } from "hono";
-import { getCookie } from "hono/cookie";
-import { verify } from "hono/jwt";
 import { Bindings } from "../index";
 import { FAVICON_LINKS } from "../favicon";
 import { readLiveSession } from "../api/live-share";
+import { captainDisplayName, readCaptainSession } from "../session";
+import {
+  escapeHTML,
+  jsonForScript,
+  sanitizeActivityType,
+  sanitizeRoomId,
+} from "../sanitize";
 
 const tracker = new Hono<{ Bindings: Bindings }>();
 
@@ -11,23 +16,13 @@ const tracker = new Hono<{ Bindings: Bindings }>();
 // 1. RADAR OMNI-TRACKER (With Guest, Blackbox, Auto-Pause & Temp Tracker)
 // ==========================================
 tracker.get("/record", async (c) => {
-  const token = getCookie(c, "gaspool_session");
-  let isCaptain = false;
-  let userEmail = "Tamu Peleton";
-
-  if (token) {
-    try {
-      const payload = (await verify(token, c.env.JWT_SECRET, "HS256")) as {
-        email: string;
-      };
-      userEmail = payload.email;
-      isCaptain = true;
-    } catch (e) {}
-  }
-
-  const captainName = userEmail.split("@")[0].toUpperCase();
-  const type = c.req.query("type") || "ride";
-  const room = (c.req.query("room") || "SINGLE_MODE").toUpperCase();
+  const session = await readCaptainSession(c);
+  const isCaptain = Boolean(session);
+  const captainName = isCaptain
+    ? captainDisplayName(session!.email)
+    : "TAMU";
+  const type = String(sanitizeActivityType(c.req.query("type")));
+  const room = String(sanitizeRoomId(c.req.query("room") || "SINGLE_MODE") || "SINGLE_MODE");
   const routeId = (c.req.query("route") || "").replace(/[^0-9]/g, "");
   const isPeleton = room !== "SINGLE_MODE";
 
@@ -38,7 +33,7 @@ tracker.get("/record", async (c) => {
       ${FAVICON_LINKS}
         <title>Gaspool Record: ${type.toUpperCase()}</title>
         <meta charset="UTF-8">
-        <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+        <meta name="viewport" content="width=device-width, initial-scale=1.0">
         <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.css" />
         <script src="https://html2canvas.hertzen.com/dist/html2canvas.min.js"></script>
         <style>
@@ -597,12 +592,12 @@ tracker.get("/record", async (c) => {
 			const key = 'gaspool_blackbox_session';
 			const trackingModeKey = 'gaspool_tracking_mode';
 			const offlineRoutePackKey = 'gaspool_offline_route_packs_v1';
-			const roomID = "${room}";
-			const plannedRouteId = "${routeId}";
+			const roomID = ${jsonForScript(room)};
+			const plannedRouteId = ${jsonForScript(routeId)};
 			let activePlannedRouteId = plannedRouteId;
 			let peletonRouteVersion = 0;
 			let lastPeletonRouteCheck = 0;
-			let userName = "${captainName}";
+			let userName = ${jsonForScript(captainName)};
 			// The live broadcast room is deliberately kept separate from roomID.
 			//
 			// roomID defines the "peleton ride" identity and is used in many
@@ -768,15 +763,44 @@ tracker.get("/record", async (c) => {
     console.warn("IndexedDB dimatikan atau tidak tersedia. Menjalankan radar tanpa mode brankas/bunker.");
 }
 
+let pendingPointWrites = 0;
 function savePointDB(point) {
-    try {
-        // Make sure the db exists and the table is already created before saving
-        if (db && db.objectStoreNames.contains(STORE_NAME)) {
-            db.transaction(STORE_NAME, "readwrite").objectStore(STORE_NAME).add(point);
+    return new Promise(function(resolve) {
+        try {
+            if (db && db.objectStoreNames.contains(STORE_NAME)) {
+                pendingPointWrites += 1;
+                const tx = db.transaction(STORE_NAME, "readwrite");
+                tx.objectStore(STORE_NAME).add(point);
+                tx.oncomplete = function() {
+                    pendingPointWrites = Math.max(0, pendingPointWrites - 1);
+                    resolve(true);
+                };
+                tx.onerror = function() {
+                    pendingPointWrites = Math.max(0, pendingPointWrites - 1);
+                    console.warn("Gagal menyimpan titik koordinat ke memori lokal");
+                    resolve(false);
+                };
+                return;
+            }
+        } catch(e) {
+            console.warn("Gagal menyimpan titik koordinat ke memori lokal", e);
         }
-    } catch(e) {
-        console.warn("Gagal menyimpan titik koordinat ke memori lokal", e);
-    }
+        resolve(false);
+    });
+}
+
+function waitForPendingPointWrites() {
+    return new Promise(function(resolve) {
+        const started = Date.now();
+        const tick = function() {
+            if (pendingPointWrites <= 0 || Date.now() - started > 4000) {
+                resolve();
+                return;
+            }
+            setTimeout(tick, 40);
+        };
+        tick();
+    });
 }
 
 function clearDB() {
@@ -3145,13 +3169,24 @@ function gpsQuality(acc) {
 						});
 					}
 				} 
-				catch (err) {}
+				catch (err) {
+					console.warn('Wake lock tidak tersedia:', err);
+				}
 			}
 			function releaseWakeLock() {
 				if (wakeLock !== null) wakeLock.release().then(() => { wakeLock = null; });
 			}
 			document.addEventListener('visibilitychange', async () => {
 				if (rec && document.visibilityState === 'visible') await requestWakeLock();
+			});
+			window.addEventListener('pageshow', async () => {
+				if (rec) await requestWakeLock();
+			});
+			window.addEventListener('beforeunload', function(event) {
+				if (rec) {
+					event.preventDefault();
+					event.returnValue = '';
+				}
 			});
 
 			window.addEventListener('offline', function() {
@@ -3316,7 +3351,7 @@ if (!gpsStatus) return;
   isPaused = false;
 
   const statusText =
-    ${isPeleton ? `"● PELETON: ${room}"` : `"● SATELLITE ACTIVE"`};
+    ${isPeleton ? jsonForScript("● PELETON: " + room) : jsonForScript("● SATELLITE ACTIVE")};
 
   const statusColor =
     ${isPeleton ? `"#8e44ad"` : `"#2ecc71"`};
@@ -3504,7 +3539,16 @@ if (!gpsStatus) return;
 							const feed = document.getElementById('radioFeed');
 							const item = document.createElement('div');
 							item.className = 'radio-item';
-							item.innerHTML = '<span style="font-size:16px;">🔊</span><span style="font-size:10px; font-weight:bold; color:white;">' + r.user.replace(/[^a-zA-Z0-9 ]/g, '') + '</span>';
+							const radioIcon = document.createElement('span');
+							radioIcon.style.fontSize = '16px';
+							radioIcon.textContent = '🔊';
+							const radioName = document.createElement('span');
+							radioName.style.fontSize = '10px';
+							radioName.style.fontWeight = 'bold';
+							radioName.style.color = 'white';
+							radioName.textContent = String(r.user || '').replace(/[^a-zA-Z0-9 ]/g, '');
+							item.appendChild(radioIcon);
+							item.appendChild(radioName);
 							feed.appendChild(item);
 							
 							if(feed.children.length > 3) feed.removeChild(feed.firstChild);
@@ -4196,6 +4240,14 @@ if (!gpsStatus) return;
 								body: JSON.stringify(payloads[i])
 							});
 							if (!res.ok) uploadSuccess = false;
+							else {
+								try {
+									const payload = await res.json();
+									if (!payload || payload.success !== true || payload.waiting) uploadSuccess = false;
+								} catch (parseErr) {
+									uploadSuccess = false;
+								}
+							}
 						} catch(err) {
 							uploadSuccess = false;
 						}
@@ -4293,6 +4345,7 @@ if (!gpsStatus) return;
 			async function finishTracking() {
 				if (isStealthMode) disableStealth();
 				stopLiveEngines();
+				await waitForPendingPointWrites();
 
 				const dur = Math.floor(movingTime);
 
@@ -4306,8 +4359,7 @@ if (!gpsStatus) return;
 					document.getElementById('fin-time').innerText = document.getElementById('val-time').innerText;
 					document.getElementById('fin-spd').innerText = (dist / (dur / 3600) || 0).toFixed(1);
 					document.getElementById('guestFinish').style.display = 'flex';
-					localStorage.removeItem(key);
-					clearDB();
+					alert('Jejak tamu tetap disimpan di perangkat ini. Jangan hapus data browser sebelum mengekspor atau kapten menyimpan aktivitas.');
 					return;
 				}
 
@@ -4562,7 +4614,24 @@ if (!gpsStatus) return;
 			}
 			function uploadVoice() {
 				const fd = new FormData(); fd.append('room', roomID); fd.append('user', userName); fd.append('audio', new Blob(audioChunks, {type:'audio/webm'}));
-				fetch('/api/radio', {method: 'POST', body: fd}).then(() => { document.getElementById('btnPTT').innerText = "🎤 TAHAN BICARA"; });
+				fetch('/api/radio', {method: 'POST', body: fd}).then(async (res) => {
+					document.getElementById('btnPTT').innerText = "🎤 TAHAN BICARA";
+					if (!res.ok) alert('Transmisi radio gagal dikirim.');
+					else {
+						try {
+							const payload = await res.json();
+							if (!payload || payload.success !== true) alert('Transmisi radio gagal dikirim.');
+						} catch (e) {
+							alert('Transmisi radio gagal dikirim.');
+						}
+					}
+				}).catch(() => {
+					document.getElementById('btnPTT').innerText = "🎤 TAHAN BICARA";
+					alert('Transmisi radio gagal dikirim.');
+				});
+			}
+			if ('serviceWorker' in navigator) {
+				navigator.serviceWorker.register('/sw.js').catch(function() {});
 			}
         </script>
     </body>
@@ -4574,7 +4643,8 @@ if (!gpsStatus) return;
 // 2. RADAR SPECTATOR (Family / Watch mode)
 // ==========================================
 tracker.get("/radar/:room", async (c) => {
-  const room = c.req.param("room").toUpperCase();
+  const room = sanitizeRoomId(c.req.param("room"));
+  if (!room) return c.text("Room tidak valid.", 400);
 
   // Peleton rooms are chosen by the users themselves and are worth showing
   // (participants need to know which room they joined). A solo broadcast is the opposite:
@@ -4583,11 +4653,12 @@ tracker.get("/radar/:room", async (c) => {
   // the display differs here, while the page is rendered.
   const liveSession = await readLiveSession(c.env.GASPOOL_RADAR, room);
   const isLiveShare = liveSession !== null;
-  const pageTitle = isLiveShare ? "Gowes Live" : `Radar Peleton: ${room}`;
+  const pageTitle = isLiveShare ? "Gowes Live" : `Radar Peleton: ${escapeHTML(room)}`;
   const headline = isLiveShare ? "GOWES LIVE" : "RADAR PELETON";
+  const liveUser = liveSession && liveSession.user ? String(liveSession.user) : "";
   const subline = isLiveShare
-    ? `${liveSession.user ? liveSession.user : "Pesepeda"} · lokasi langsung`
-    : `ROOM: ${room}`;
+    ? `${escapeHTML(liveUser || "Pesepeda")} · lokasi langsung`
+    : `ROOM: ${escapeHTML(room)}`;
 
   // The invitation text is built here and sent as a JSON literal, not
   // assembled in the browser: the room variable only exists on the server, and
@@ -4595,7 +4666,6 @@ tracker.get("/radar/:room", async (c) => {
   const shareIntro = isLiveShare
     ? "Pantau pergerakan gowes saya secara live!"
     : `Pantau pergerakan gowes peleton secara live!\nRoom: *${room}*`;
-
   return c.html(`
     <!DOCTYPE html>
     <html lang="id">
@@ -4603,7 +4673,7 @@ tracker.get("/radar/:room", async (c) => {
       ${FAVICON_LINKS}
         <title>${pageTitle}</title>
         <meta charset="UTF-8">
-        <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+        <meta name="viewport" content="width=device-width, initial-scale=1.0">
         <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.css" />
         <style>
             :root { --primary: #FF5F00; --bg: #000; }
@@ -4744,7 +4814,7 @@ tracker.get("/radar/:room", async (c) => {
 
             async function fetchRadar() {
                 try {
-                    const res = await fetch('/api/radar_view/' + '${room}');
+                    const res = await fetch('/api/radar_view/' + ${jsonForScript(room)});
                     const data = await res.json();
                     if(data.success && data.participants) {
                         let hasUpdate = false;
