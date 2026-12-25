@@ -4,10 +4,12 @@ import { sign } from "hono/jwt";
 import * as bcrypt from "bcryptjs";
 import { Bindings } from "../index";
 import { FAVICON_LINKS } from "../favicon";
+import { getJwtSecret } from "../session";
 
 const auth = new Hono<{ Bindings: Bindings }>();
 
 auth.get("/login", (c) => {
+  const needsSetupToken = Boolean(String(c.env.SETUP_TOKEN || "").trim());
   return c.html(`
     <!DOCTYPE html>
     <html lang="id">
@@ -135,8 +137,17 @@ auth.get("/login", (c) => {
                     </span>
                 </div>
                 
+                ${
+                  needsSetupToken
+                    ? `<div class="form-group">
+                    <label>TOKEN SETUP</label>
+                    <input type="password" name="setup_token" required autocomplete="off">
+                </div>`
+                    : ""
+                }
+
                 <div class="turnstile-box">
-                    <div class="cf-turnstile" data-sitekey="${c.env.TURNSTILE_SITE_KEY}" data-theme="dark"></div>
+                    <div class="cf-turnstile" data-sitekey="${String(c.env.TURNSTILE_SITE_KEY || "").replace(/"/g, "")}" data-theme="dark"></div>
                 </div>
 
                 <button type="submit" class="btn">MASUK MARKAS</button>
@@ -191,12 +202,8 @@ const LOGIN_WINDOW_MS = 15 * 60 * 1000;
 const LOGIN_MAX_ATTEMPTS = 8;
 
 const getClientIp = (c: any) => {
-  const header =
-    c.req.header("cf-connecting-ip") ||
-    c.req.header("x-forwarded-for") ||
-    c.req.header("x-real-ip") ||
-    "";
-  return String(header).split(",")[0].trim() || "unknown";
+  const header = c.req.header("cf-connecting-ip") || "";
+  return String(header).trim() || "unknown";
 };
 
 const countRecentAttempts = async (db: D1Database, ip: string) => {
@@ -214,10 +221,8 @@ const countRecentAttempts = async (db: D1Database, ip: string) => {
 
     return Number(row.attempts || 0);
   } catch (error) {
-    // If the table cannot be read, login is still served. Blocking login
-    // because of a database fault would lock the owner out of their own app.
     console.warn("Login rate limit tidak bisa dibaca:", error);
-    return 0;
+    return LOGIN_MAX_ATTEMPTS;
   }
 };
 
@@ -267,6 +272,7 @@ auth.post("/login", async (c) => {
   const email = ((body["email"] as string) || "").trim().toLowerCase();
   const password = body["password"] as string;
   const turnstileResponse = body["cf-turnstile-response"] as string;
+  const setupToken = String(body["setup_token"] || "").trim();
   const clientIp = getClientIp(c);
 
   // Checked before Turnstile and bcrypt: both are expensive, and that is exactly
@@ -310,10 +316,18 @@ auth.post("/login", async (c) => {
       "SELECT COUNT(*) as total FROM users",
     ).first();
     if (count && count.total === 0) {
-      // CHANGE: use an async function (await) so the Cloudflare CPU does not hang
+      const requiredSetup = String(c.env.SETUP_TOKEN || "").trim();
+      if (requiredSetup && setupToken !== requiredSetup) {
+        return c.html(
+          '<div style="text-align:center; padding-top:50px; color:white; background:#0a0a12; height:100vh;"><h3>Token setup wajib diisi untuk akun pertama.</h3><a href="/login" style="color:#FF5F00;">Kembali</a></div>',
+        );
+      }
+
       const hashedPassword = await bcrypt.hash(password, 10);
       await c.env.DB.prepare(
-        "INSERT INTO users (email, password) VALUES (?, ?)",
+        `INSERT INTO users (email, password)
+         SELECT ?, ?
+         WHERE (SELECT COUNT(*) FROM users) = 0`,
       )
         .bind(email, hashedPassword)
         .run();
@@ -332,7 +346,7 @@ auth.post("/login", async (c) => {
           email: user.email,
           exp: Math.floor(Date.now() / 1000) + 60 * 60 * 24 * 7,
         },
-        c.env.JWT_SECRET,
+        getJwtSecret(c.env),
         "HS256",
       );
 
@@ -367,12 +381,16 @@ auth.post("/login", async (c) => {
   }
 });
 
-auth.get("/logout", (c) => {
+auth.post("/logout", (c) => {
   deleteCookie(c, "gaspool_session", {
     path: "/",
   });
 
   return c.redirect("/login");
+});
+
+auth.get("/logout", (c) => {
+  return c.redirect("/");
 });
 
 export default auth;

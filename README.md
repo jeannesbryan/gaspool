@@ -358,6 +358,8 @@ https://your-domain.com/login
 
 The first successful login creates the first captain account automatically if the `users` table is empty.
 
+Set `SETUP_TOKEN` as a Worker secret before that first login on a public URL. When it is set, the login form asks for the token and refuses to create the captain account without it. After the first account exists, the token is ignored.
+
 After login:
 
 - `/` opens the private dashboard.
@@ -446,9 +448,8 @@ Settings > Public access). Route JSON files and peleton radio recordings are
 served from it, and it is added to the `media-src` Content-Security-Policy
 directive so the browser will play the recordings.
 
-Set it. If you leave it out, the Worker falls back to the original author's
-bucket address, which means the routes you save will link to a bucket you do
-not own.
+Set it. If you leave it out, the Worker refuses to start rather than linking
+saved routes to a bucket you do not own.
 
 ### Secret variables
 
@@ -456,7 +457,12 @@ not own.
 JWT_SECRET
 TURNSTILE_SECRET_KEY
 ORS_API_KEY
+SETUP_TOKEN
 ```
+
+`SETUP_TOKEN` is optional after the first captain account exists. Set it before the first login on a public URL.
+
+`GEOCODE_COUNTRY` is optional. When it is a two-letter country code, location search is limited to that country. Leave it empty to search worldwide.
 
 Set production secrets with Wrangler:
 
@@ -464,6 +470,7 @@ Set production secrets with Wrangler:
 npx wrangler secret put JWT_SECRET
 npx wrangler secret put TURNSTILE_SECRET_KEY
 npx wrangler secret put ORS_API_KEY
+npx wrangler secret put SETUP_TOKEN
 ```
 
 Generate a strong JWT secret:
